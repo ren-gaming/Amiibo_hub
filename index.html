@@ -253,6 +253,8 @@
         let lastScanFiles = [];         // every .bin path found in the latest scan
         let aliasData = null;           // optional amiibo-aliases.json: file name -> Amiibo ID
         let aliasPromise = null;
+        let lastScanInput = null;       // raw scan data { names, metaIds, metaFiles }: lets matching be re-run when the lists change
+        let lastVerifyKey = '';
 
         // DOM Elements
         const connectBtn = document.getElementById('connectBtn');
@@ -401,7 +403,7 @@
         }
 
         // ---------- Remember the last scan (stored in this browser only) ----------
-        const LAST_SCAN_KEY = 'pixlHub.lastScan.v1';
+        const LAST_SCAN_KEY = 'pixlHub.lastScan.v2'; // v1 saved only the matched IDs, which went stale when the alias list loaded late
 
         function showLastScanInfo(rec, restored) {
             const when = new Date(rec.time).toLocaleString();
@@ -421,7 +423,10 @@
             const rec = {
                 time: new Date().toISOString(),
                 fileCount,
-                ids: amiiboDatabase.filter(a => a.isLoaded).map(a => a.id)
+                ids: amiiboDatabase.filter(a => a.isLoaded).map(a => a.id),
+                files: lastScanInput ? lastScanInput.names : [],
+                metaIds: lastScanInput ? lastScanInput.metaIds : [],
+                metaFiles: lastScanInput ? lastScanInput.metaFiles : 0
             };
             try { localStorage.setItem(LAST_SCAN_KEY, JSON.stringify(rec)); } catch (_) {}
             showLastScanInfo(rec, false);
@@ -432,6 +437,9 @@
                 const rec = JSON.parse(localStorage.getItem(LAST_SCAN_KEY) || 'null');
                 if (!rec || !Array.isArray(rec.ids)) return false;
                 loadedAmiiboIds = new Set(rec.ids);
+                if (Array.isArray(rec.files) && rec.files.length) {
+                    lastScanInput = { names: rec.files, metaIds: rec.metaIds || [], metaFiles: rec.metaFiles || 0 };
+                }
                 hasScanResults = true;
                 lastScanFileCount = rec.fileCount || 0;
                 showLastScanInfo(rec, true);
@@ -488,21 +496,46 @@
         // amiibo-aliases.json maps the file names of a known Amiibo pack to Amiibo IDs, so those files
         // are identified exactly instead of guessed. "covered" lists every Amiibo the pack has a file for:
         // an Amiibo outside that list can't be confirmed missing, so it is shown as Unverified.
+        // Re-run the matching on the last scan with whatever lists are loaded NOW. Called whenever the
+        // Amiibo list or alias list arrives or changes, so a scan is never judged against a half-loaded state.
+        function rematchNow(reason) {
+            if (!lastScanInput || !amiiboDatabase.length || isScanning) return false;
+            log(`Re-checking the last scan (${reason})...`);
+            processScannedFiles(lastScanInput.names, new Set(lastScanInput.metaIds), { metaFiles: lastScanInput.metaFiles });
+            return true;
+        }
+
+        // Verification: both lists are loaded -> check they agree, and say so in plain numbers.
+        function verifyAliasData() {
+            if (!aliasData || !amiiboDatabase.length) return;
+            const key = amiiboDatabase.length + ':' + aliasData.count;
+            if (key === lastVerifyKey) return;
+            lastVerifyKey = key;
+            const ids = new Set(amiiboDatabase.map(a => normalizeHex(a.id)));
+            const stray = Object.values(aliasData.map).filter(v => !ids.has(normalizeHex(v))).length;
+            const notCovered = amiiboDatabase.filter(a => !aliasData.covered.has(normalizeHex(a.id))).length;
+            log(`Alias list verified against ${amiiboDatabase.length} Amiibo: ${stray} alias(es) point to an unknown ID; ${notCovered} Amiibo are not covered by the pack and show as Unverified if missing.`);
+        }
+
         async function loadAliases() {
             const ctrl = new AbortController();
             const timer = setTimeout(() => ctrl.abort(), 6000);
             try {
-                const res = await fetch('./amiibo-aliases.json', { signal: ctrl.signal });
+                const res = await fetch('./amiibo-aliases.json', { signal: ctrl.signal, cache: 'no-store' });
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                const data = await res.json();
+                const text = await res.text();
+                if (text.trim().startsWith('<')) throw new Error('got a web page instead of JSON - check the file name, its location and any rewrite rules');
+                const data = JSON.parse(text);
                 if (!data || typeof data.aliases !== 'object' || data.aliases === null) throw new Error('unexpected format');
                 aliasData = {
                     map: data.aliases,
                     covered: new Set((data.covered || []).map(id => normalizeHex(id))),
                     count: Object.keys(data.aliases).length
                 };
-                log(`Loaded alias list: ${aliasData.count} file names covering ${aliasData.covered.size} Amiibo.`);
-                if (hasScanResults) updateAmiiboStatus(true);
+                const badIds = Object.values(data.aliases).filter(v => normalizeHex(v).length !== 16).length;
+                log(`Loaded alias list: ${aliasData.count} file names covering ${aliasData.covered.size} Amiibo${badIds ? ` (${badIds} entries have a malformed ID and cannot match)` : ''}.`);
+                verifyAliasData();
+                if (!rematchNow('alias list loaded') && hasScanResults) updateAmiiboStatus(true);
             } catch (err) {
                 aliasData = null;
                 log(`No alias list in use (${err.name === 'AbortError' ? 'timed out' : err.message}). Using name matching only.`);
@@ -745,8 +778,9 @@
                     populateSeriesDropdown();
                     if (Array.from(seriesFilter.options).some(o => o.value === keep)) seriesFilter.value = keep;
 
+                    verifyAliasData();
                     if (hasScanResults) {
-                        updateAmiiboStatus(true);
+                        if (!rematchNow('newer Amiibo added')) updateAmiiboStatus(true);
                     } else {
                         setMissingDisplay(amiiboDatabase.length, 0);
                         renderGrid();
@@ -787,6 +821,9 @@
                 populateSeriesDropdown();
                 if (!hasScanResults) restoreLastScan();
                 if (hasScanResults) updateAmiiboStatus(true); else renderGrid();
+                verifyAliasData();
+                if (aliasPromise) await aliasPromise;   // never judge a restored scan before the alias list had its chance
+                rematchNow('Amiibo list loaded');
 
                 if (lastLoadedIsLocal) topUpFromLiveApi().catch(() => {});
             } catch (err) {
@@ -1328,6 +1365,7 @@
                 .filter(f => f && typeof f.name === 'string' && f.name.trim())
                 .map(f => ({ name: f.name.trim(), path: String(f.path || f.name) }));
             loadedFilenames = files.map(f => f.name);
+            lastScanInput = { names: files, metaIds: [...metaIds], metaFiles: info.metaFiles || 0 };
 
             log(`Found ${files.length} files on Pixl.js device.`);
             loadedAmiiboIds.clear();
